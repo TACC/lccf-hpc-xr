@@ -5799,6 +5799,11 @@
           "id": "3f5b3771-5372-46b1-990b-c108282d4f7b",
           "name": "credits-button-overlay",
           "parameters": {}
+        },
+        "fb9fa295-4939-420b-961b-f5121d6e232d": {
+          "id": "fb9fa295-4939-420b-961b-f5121d6e232d",
+          "name": "help-overlay",
+          "parameters": {}
         }
       },
       "name": "UI Manager",

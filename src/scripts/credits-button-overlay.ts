@@ -1,93 +1,59 @@
 import * as ecs from '@8thwall/ecs'
+import {WindowEvents} from './events'
+import {injectStyle, makeHudButton} from './overlay-ui'
+
+const BUTTON_ID = 'ui-credits-button'
+const STYLE_ID = 'ui-credits-button-styles'
+const APPEAR_DELAY_MS = 500
+
+const CSS = `
+  #${BUTTON_ID} {
+    position: fixed;
+    bottom: 24px;
+    left: 24px;
+    z-index: 99999;
+  }
+
+  #${BUTTON_ID}.hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(10px);
+  }
+`
+
+const cleanups = new Map<unknown, () => void>()
 
 ecs.registerComponent({
   name: 'credits-button-overlay',
   add: (world, component) => {
-    console.log('CREDITS_DEBUG: Component added to world')
+    let button: HTMLButtonElement | null = null
 
-    const buttonId = 'ui-credits-button'
-    const styleId = 'ui-credits-button-styles'
+    const show = (): void => button?.classList.remove('hidden')
 
-    const injectUI = () => {
-      if (!document.getElementById(styleId)) {
-        const style = document.createElement('style')
-        style.id = styleId
-        style.textContent = `
-          .overlay-credits-btn {
-            position: fixed;
-            bottom: 24px;
-            left: 24px;
-            z-index: 99999; 
-            background: rgba(77, 255, 255, 0.1);
-            border: 1.5px solid #4DFFFF;
-            color: #4DFFFF;
-            font-family: 'Orbitron', 'Share Tech Mono', monospace;
-            font-size: 0.85rem;
-            padding: 10px 22px;
-            cursor: pointer;
-            text-transform: uppercase;
-            letter-spacing: 0.12em;
-            transition: all 0.25s ease;
-            backdrop-filter: blur(8px);
-            border-radius: 4px;
-            display: block !important;
-          }
-
-          .overlay-credits-btn:hover {
-            background: rgba(77, 255, 255, 0.22);
-            box-shadow: 0 0 18px rgba(77, 255, 255, 0.45);
-            transform: translateY(-2px);
-          }
-
-          .overlay-credits-btn.hidden {
-            opacity: 0;
-            pointer-events: none;
-            transform: translateY(10px); /* Subtle slide out */
-          }
-        `
-        document.head.appendChild(style)
-      }
-
-      if (!document.getElementById(buttonId)) {
-        const buttonHTML = `<button id="${buttonId}" class="overlay-credits-btn">Credits</button>`
-        document.body.insertAdjacentHTML('beforeend', buttonHTML)
-      }
-
-      const btn = document.getElementById(buttonId)
-      if (!btn) return
-
-      const showBtn = () => {
-        console.log('CREDITS_DEBUG: Showing Button')
-        btn.classList.remove('hidden')
-      }
-      const hideBtn = () => {
-        console.log('CREDITS_DEBUG: Hiding Button')
-        btn.classList.add('hidden')
-      }
-
-      btn.onclick = () => {
-        window.dispatchEvent(new CustomEvent('show-credits'))
-        hideBtn()
-      }
-
-      window.addEventListener('credits-closed', showBtn)
-      window.addEventListener('splash-hidden', showBtn)
-
-      const comp = component as any
-      comp._btn = btn
-      comp._showBtn = showBtn
-      comp._hideBtn = hideBtn
+    const openCredits = (): void => {
+      window.dispatchEvent(new CustomEvent(WindowEvents.SHOW_CREDITS))
+      button?.classList.add('hidden')
     }
 
-    setTimeout(injectUI, 500)
+    const timer = window.setTimeout(() => {
+      injectStyle(STYLE_ID, CSS)
+      document.getElementById(BUTTON_ID)?.remove()
+      button = makeHudButton('Credits', openCredits, BUTTON_ID)
+      document.body.appendChild(button)
+    }, APPEAR_DELAY_MS)
+
+    window.addEventListener(WindowEvents.CREDITS_CLOSED, show)
+    window.addEventListener(WindowEvents.SPLASH_HIDDEN, show)
+
+    cleanups.set(component.eid, () => {
+      window.clearTimeout(timer)
+      button?.remove()
+      window.removeEventListener(WindowEvents.CREDITS_CLOSED, show)
+      window.removeEventListener(WindowEvents.SPLASH_HIDDEN, show)
+    })
   },
-
   remove: (world, component) => {
-    const comp = component as any
-    if (comp._btn) {
-      comp._btn.remove()
-    }
-    window.removeEventListener('credits-closed', comp._showBtn)
-    window.removeEventListener('splash-hidden', comp._showBtn)
+    cleanups.get(component.eid)?.()
+    cleanups.delete(component.eid)
   },
 })

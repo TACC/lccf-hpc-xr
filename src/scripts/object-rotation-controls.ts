@@ -1,10 +1,47 @@
 import * as ecs from '@8thwall/ecs'
-import {ObjectLabel} from './object-label'
+import {CardEventData, WorldEvents} from './events'
+import {Eid, findChildWithLabel, isDescendant} from './scene-utils'
+
+interface DragData {
+  targetEid?: Eid
+  x?: number
+  y?: number
+  deltaX?: number
+  deltaY?: number
+  vx?: number
+  vy?: number
+  speed?: number
+}
+
+interface Sample {
+  x: number
+  y: number
+  t: number
+}
+
+interface Wiggle {
+  startAt: number
+  base: {x: number, y: number, z: number, w: number}
+  amplitude: number
+}
+
+const MAX_SAMPLES = 10
+const STOP_VELOCITY = 0.01
+const MIN_SAMPLE_SECONDS = 0.001
+const WIGGLE_DELAY_MS = 400
+const WIGGLE_DURATION_MS = 1600
+const WIGGLE_CYCLES = 2
+
+const cleanups = new Map<Eid, () => void>()
+const wiggles = new Map<Eid, Wiggle>()
+
+const nowSeconds = (): number => performance.now() / 1000
 
 ecs.registerComponent({
   name: 'object-rotation-controls',
   schema: {
     cameraEid: ecs.eid,
+    modelLabel: ecs.string,
     radiansPerPixel: ecs.f32,
     flickThresholdPxPerSec: ecs.f32,
     flickImpulseGain: ecs.f32,
@@ -12,8 +49,10 @@ ecs.registerComponent({
     minFlickAngularVel: ecs.f32,
     historyLookbackFrames: ecs.ui8,
     decayRate: ecs.f32,
+    introWiggleDegrees: ecs.f32,
   },
   schemaDefaults: {
+    modelLabel: 'model',
     radiansPerPixel: 1,
     flickThresholdPxPerSec: 900.0,
     flickImpulseGain: 0.08,
@@ -21,6 +60,7 @@ ecs.registerComponent({
     minFlickAngularVel: 0.8,
     historyLookbackFrames: 3,
     decayRate: 1.5,
+    introWiggleDegrees: 25,
   },
   data: {
     rotationVelocity: ecs.f32,
@@ -39,187 +79,203 @@ ecs.registerComponent({
     baseQz: ecs.f32,
     baseQw: ecs.f32,
   },
-
   add: (world, component) => {
-    const {eid, dataAttribute, schema} = component
-    const d = dataAttribute.cursor(eid)
-    d.rotationVelocity = 0
-    d.axisX = 0; d.axisY = 0; d.axisZ = 1
-    d.dragging = 0
+    type Listener = Parameters<typeof world.events.addListener>[2]
+
+    const {eid, dataAttribute} = component
+    const {
+      cameraEid, modelLabel, radiansPerPixel, flickThresholdPxPerSec, flickImpulseGain,
+      dragGain, minFlickAngularVel, historyLookbackFrames, introWiggleDegrees,
+    } = component.schema
+    const lookback = Math.max(1, historyLookbackFrames)
+    const history: Sample[] = []
+    const globalId = world.events.globalId
+
+    const initial = dataAttribute.cursor(eid)
+    initial.rotationVelocity = 0
+    initial.axisX = 0
+    initial.axisY = 0
+    initial.axisZ = 1
+    initial.dragging = 0
     dataAttribute.commit(eid)
 
-    const radiansPerPixel = Number((schema as any).radiansPerPixel)
-    const flickThreshold = Number((schema as any).flickThresholdPxPerSec)
-    const flickGain = Number((schema as any).flickImpulseGain)
-    const dragGain = Number((schema as any).dragGain)
-    const lookback = Math.max(1, Number((schema as any).historyLookbackFrames))
+    const rotationTarget = (): Eid => findChildWithLabel(world, eid, modelLabel) ?? eid
 
-    // Internal history for velocity calculation
-    const history: Map<any, Array<{x:number, y:number, t:number}>> = (ecs as any).__rotHist || new Map()
-    ;(ecs as any).__rotHist = history
-    history.set(eid, [])
-
-    const resolveTarget = (): any => {
-      // Find the specific child with the 'model' label to rotate
-      for (const childEid of world.getChildren(eid)) {
-        if (ObjectLabel.has(world, childEid)) {
-          const label = (ObjectLabel.get(world, childEid) as any).name
-          if (label === 'model') return childEid
-        }
-      }
-      return eid
+    const stopWiggle = (): void => {
+      const wiggle = wiggles.get(eid)
+      if (!wiggle) return
+      wiggles.delete(eid)
+      const {x, y, z, w} = wiggle.base
+      ecs.Quaternion.set(world, rotationTarget(), ecs.math.quat.xyzw(x, y, z, w))
     }
 
-    const camQuatOrIdentity = () => {
-      const camEid = (schema as any).cameraEid
-      if (camEid && ecs.Quaternion.has(world, camEid)) {
-        return ecs.math.quat.from(ecs.Quaternion.get(world, camEid))
-      }
-      return ecs.math.quat.xyzw(0, 0, 0, 1)
+    const onCardOpened: Listener = (event) => {
+      const {rootEid} = (event.data ?? {}) as Partial<CardEventData>
+      if (!introWiggleDegrees || rootEid == null || !isDescendant(world, eid, rootEid as Eid)) return
+      stopWiggle()
+      const {x, y, z, w} = ecs.Quaternion.get(world, rotationTarget())
+      wiggles.set(eid, {
+        startAt: performance.now() + WIGGLE_DELAY_MS,
+        base: {x, y, z, w},
+        amplitude: (introWiggleDegrees * Math.PI) / 180,
+      })
     }
 
-    const onDragStart = (event: any) => {
-      const target = resolveTarget()
-      const {targetEid, x, y} = event.data || {}
+    const onCardClosed: Listener = (event) => {
+      const {rootEid} = (event.data ?? {}) as Partial<CardEventData>
+      if (rootEid != null && isDescendant(world, eid, rootEid as Eid)) stopWiggle()
+    }
+
+    const screenToAxis = (dx: number, dy: number) => {
+      const camQ = cameraEid && ecs.Quaternion.has(world, cameraEid)
+        ? ecs.math.quat.from(ecs.Quaternion.get(world, cameraEid))
+        : ecs.math.quat.xyzw(0, 0, 0, 1)
+      const right = camQ.timesVec(ecs.math.vec3.xyz(1, 0, 0))
+      const up = camQ.timesVec(ecs.math.vec3.xyz(0, 1, 0))
+      const ax = up.x * dx + right.x * dy
+      const ay = up.y * dx + right.y * dy
+      const az = up.z * dx + right.z * dy
+      const len = Math.hypot(ax, ay, az) || 1
+      return {x: ax / len, y: ay / len, z: az / len}
+    }
+
+    const onDragStart: Listener = (event) => {
+      const target = rotationTarget()
+      const {targetEid, x = 0, y = 0} = (event.data ?? {}) as DragData
       if (targetEid != null && targetEid !== eid && targetEid !== target) return
 
-      const s = dataAttribute.cursor(eid)
-      s.dragging = 1
-      s.rotationVelocity = 0  // Kill existing spin on touch
-      s.startX = x; s.startY = y
-      s.lastX = x; s.lastY = y
-      const now = performance.now() / 1000
-      s.startT = now; s.lastT = now
-
+      stopWiggle()
+      const now = nowSeconds()
       const base = ecs.Quaternion.get(world, target)
-      s.baseQx = base.x; s.baseQy = base.y; s.baseQz = base.z; s.baseQw = base.w
+      const state = dataAttribute.cursor(eid)
+      state.dragging = 1
+      state.rotationVelocity = 0
+      state.startX = x
+      state.startY = y
+      state.lastX = x
+      state.lastY = y
+      state.startT = now
+      state.lastT = now
+      state.baseQx = base.x
+      state.baseQy = base.y
+      state.baseQz = base.z
+      state.baseQw = base.w
       dataAttribute.commit(eid)
 
-      const H = history.get(eid)!
-      H.length = 0
-      H.push({x, y, t: now})
+      history.length = 0
+      history.push({x, y, t: now})
     }
 
-    const onDrag = (event: any) => {
-      const target = resolveTarget()
-      const s = dataAttribute.cursor(eid)
-      if (!s.dragging) return
+    const onDrag: Listener = (event) => {
+      const state = dataAttribute.cursor(eid)
+      if (!state.dragging) return
 
-      const x = event.data?.x ?? (s.lastX + Number(event.data?.deltaX || 0))
-      const y = event.data?.y ?? (s.lastY + Number(event.data?.deltaY || 0))
+      const data = (event.data ?? {}) as DragData
+      const x = data.x ?? state.lastX + Number(data.deltaX || 0)
+      const y = data.y ?? state.lastY + Number(data.deltaY || 0)
+      const dx = x - state.startX
+      const dy = y - state.startY
+      const pixels = Math.hypot(dx, dy)
 
-      const dx = (x - s.startX)
-      const dy = (y - s.startY)
-      const pix = Math.hypot(dx, dy)
-
-      if (pix > 1e-6) {
-        const camQ = camQuatOrIdentity()
-        const camRight = camQ.timesVec(ecs.math.vec3.xyz(1, 0, 0))
-        const camUp = camQ.timesVec(ecs.math.vec3.xyz(0, 1, 0))
-
-        // Rotation axis is perpendicular to drag direction
-        const ax = camUp.x * dx + camRight.x * dy
-        const ay = camUp.y * dx + camRight.y * dy
-        const az = camUp.z * dx + camRight.z * dy
-        const len = Math.hypot(ax, ay, az) || 1
-
-        const angle = pix * radiansPerPixel * dragGain
-        const half = angle * 0.5
-        const sQ = Math.sin(half); const cQ = Math.cos(half)
-        const dq = ecs.math.quat.xyzw((ax / len) * sQ, (ay / len) * sQ, (az / len) * sQ, cQ)
-
-        const baseQ = ecs.math.quat.xyzw(s.baseQx, s.baseQy, s.baseQz, s.baseQw)
-        ecs.Quaternion.set(world, target, ecs.math.quat.from(dq).times(baseQ))
+      if (pixels > 1e-6) {
+        const axis = screenToAxis(dx, dy)
+        const half = (pixels * radiansPerPixel * dragGain) / 2
+        const s = Math.sin(half)
+        const dq = ecs.math.quat.xyzw(axis.x * s, axis.y * s, axis.z * s, Math.cos(half))
+        const baseQ = ecs.math.quat.xyzw(state.baseQx, state.baseQy, state.baseQz, state.baseQw)
+        ecs.Quaternion.set(world, rotationTarget(), ecs.math.quat.from(dq).times(baseQ))
       }
 
-      const now = performance.now() / 1000
-      s.lastX = x; s.lastY = y; s.lastT = now
+      const now = nowSeconds()
+      state.lastX = x
+      state.lastY = y
+      state.lastT = now
       dataAttribute.commit(eid)
 
-      const H = history.get(eid)!
-      H.push({x, y, t: now})
-      if (H.length > 10) H.shift()
+      history.push({x, y, t: now})
+      if (history.length > MAX_SAMPLES) history.shift()
     }
 
-    const onDragEnd = (event: any) => {
-      const s = dataAttribute.cursor(eid)
-      if (!s.dragging) return
-      s.dragging = 0
+    const onDragEnd: Listener = (event) => {
+      const state = dataAttribute.cursor(eid)
+      if (!state.dragging) return
+      state.dragging = 0
 
-      const H = history.get(eid) || []
-      let vx = Number(event.data?.vx || 0)
-      let vy = Number(event.data?.vy || 0)
-      let speed = Number(event.data?.speed || 0)
+      const data = (event.data ?? {}) as DragData
+      let vx = Number(data.vx || 0)
+      let vy = Number(data.vy || 0)
+      let speed = Number(data.speed || 0)
 
-      // Fallback velocity calculation if the event doesn't provide it
-      if (speed <= 0 && H.length >= 2) {
-        const A = H[Math.max(0, H.length - 1 - lookback)]
-        const B = H[H.length - 1]
-        const dt = Math.max(0.001, B.t - A.t)
-        vx = (B.x - A.x) / dt
-        vy = (B.y - A.y) / dt
+      if (speed <= 0 && history.length >= 2) {
+        const from = history[Math.max(0, history.length - 1 - lookback)]
+        const to = history[history.length - 1]
+        const dt = Math.max(MIN_SAMPLE_SECONDS, to.t - from.t)
+        vx = (to.x - from.x) / dt
+        vy = (to.y - from.y) / dt
         speed = Math.hypot(vx, vy)
       }
 
-      if (speed > flickThreshold) {
-        const camQ = camQuatOrIdentity()
-        const camRight = camQ.timesVec(ecs.math.vec3.xyz(1, 0, 0))
-        const camUp = camQ.timesVec(ecs.math.vec3.xyz(0, 1, 0))
-
-        const ax = camUp.x * vx + camRight.x * vy
-        const ay = camUp.y * vx + camRight.y * vy
-        const az = camUp.z * vx + camRight.z * vy
-        const len = Math.hypot(ax, ay, az) || 1
-
-        s.axisX = ax / len; s.axisY = ay / len; s.axisZ = az / len
-        s.rotationVelocity = Math.max(speed * flickGain, Number((schema as any).minFlickAngularVel))
+      if (speed > flickThresholdPxPerSec) {
+        const axis = screenToAxis(vx, vy)
+        state.axisX = axis.x
+        state.axisY = axis.y
+        state.axisZ = axis.z
+        state.rotationVelocity = Math.max(speed * flickImpulseGain, minFlickAngularVel)
       } else {
-        s.rotationVelocity = 0
+        state.rotationVelocity = 0
       }
       dataAttribute.commit(eid)
     }
 
-    world.events.addListener(world.events.globalId, 'on-drag-start', onDragStart)
-    world.events.addListener(world.events.globalId, 'on-drag', onDrag)
-    world.events.addListener(world.events.globalId, 'on-drag-end', onDragEnd)
+    world.events.addListener(globalId, WorldEvents.DRAG_START, onDragStart)
+    world.events.addListener(globalId, WorldEvents.DRAG, onDrag)
+    world.events.addListener(globalId, WorldEvents.DRAG_END, onDragEnd)
+    world.events.addListener(globalId, WorldEvents.CARD_OPENED, onCardOpened)
+    world.events.addListener(globalId, WorldEvents.CARD_CLOSED, onCardClosed)
+
+    cleanups.set(eid, () => {
+      world.events.removeListener(globalId, WorldEvents.DRAG_START, onDragStart)
+      world.events.removeListener(globalId, WorldEvents.DRAG, onDrag)
+      world.events.removeListener(globalId, WorldEvents.DRAG_END, onDragEnd)
+      world.events.removeListener(globalId, WorldEvents.CARD_OPENED, onCardOpened)
+      world.events.removeListener(globalId, WorldEvents.CARD_CLOSED, onCardClosed)
+      wiggles.delete(eid)
+    })
   },
-
   tick: (world, component) => {
-    const s = component.data as any
-    if (s.dragging || s.rotationVelocity <= 0) return
+    const target = findChildWithLabel(world, component.eid, component.schema.modelLabel) ?? component.eid
 
-    const dt = world.time.delta * 0.001
-
-    // Find model target
-    let targetEid = component.eid
-    for (const childEid of world.getChildren(component.eid)) {
-      if (ObjectLabel.has(world, childEid)) {
-        if ((ObjectLabel.get(world, childEid) as any).name === 'model') {
-          targetEid = childEid
-          break
-        }
+    const wiggle = wiggles.get(component.eid)
+    if (wiggle) {
+      const progress = (performance.now() - wiggle.startAt) / WIGGLE_DURATION_MS
+      if (progress < 0) return
+      const {x, y, z, w} = wiggle.base
+      const base = ecs.math.quat.xyzw(x, y, z, w)
+      if (progress >= 1) {
+        wiggles.delete(component.eid)
+        ecs.Quaternion.set(world, target, base)
+        return
       }
+      const angle = wiggle.amplitude * Math.sin(2 * Math.PI * WIGGLE_CYCLES * progress) * (1 - progress)
+      const turn = ecs.math.quat.xyzw(0, Math.sin(angle / 2), 0, Math.cos(angle / 2))
+      ecs.Quaternion.set(world, target, ecs.math.quat.from(turn).times(base))
+      return
     }
 
-    // Apply Rotation
-    const axis = ecs.math.vec3.xyz(s.axisX, s.axisY, s.axisZ)
-    const angle = s.rotationVelocity * dt
-    const half = angle * 0.5
-    const sinH = Math.sin(half); const cosH = Math.cos(half)
-    const dq = ecs.math.quat.xyzw(axis.x * sinH, axis.y * sinH, axis.z * sinH, cosH)
+    const state = component.data
+    if (state.dragging || state.rotationVelocity <= 0) return
 
-    const curQ = ecs.Quaternion.get(world, targetEid)
-    const nextQ = ecs.math.quat.from(dq).times(curQ)
-    ecs.Quaternion.set(world, targetEid, nextQ)
+    const dt = world.time.delta * 0.001
+    const half = (state.rotationVelocity * dt) / 2
+    const s = Math.sin(half)
+    const dq = ecs.math.quat.xyzw(state.axisX * s, state.axisY * s, state.axisZ * s, Math.cos(half))
+    ecs.Quaternion.set(world, target, ecs.math.quat.from(dq).times(ecs.Quaternion.get(world, target)))
 
-    // Apply Decay
-    const decay = Number((component.schema as any).decayRate ?? 1.5)
-    s.rotationVelocity *= Math.pow(0.1, dt * decay)  // Smoother exponential decay
-    if (s.rotationVelocity < 0.01) s.rotationVelocity = 0
+    state.rotationVelocity *= Math.pow(0.1, dt * component.schema.decayRate)
+    if (state.rotationVelocity < STOP_VELOCITY) state.rotationVelocity = 0
   },
-
   remove: (world, component) => {
-    const map: Map<any, any> | undefined = (ecs as any).__rotHist
-    if (map) map.delete(component.eid)
+    cleanups.get(component.eid)?.()
+    cleanups.delete(component.eid)
   },
 })

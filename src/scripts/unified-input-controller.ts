@@ -1,5 +1,21 @@
 import * as ecs from '@8thwall/ecs'
-import {ObjectLabel} from './object-label'
+import {WorldEvents} from './events'
+import {Eid, isDescendant, labelOf} from './scene-utils'
+
+interface TouchData {
+  target?: Eid
+  targetEid?: Eid
+  position?: {x: number, y: number}
+  vx?: number
+  vy?: number
+  speed?: number
+}
+
+type Hit = {kind: 'audio', eid: Eid} | {kind: 'model'} | null
+
+const cleanups = new Map<Eid, () => void>()
+
+const hitEntity = (data: TouchData | undefined): Eid | undefined => data?.target ?? data?.targetEid
 
 ecs.registerComponent({
   name: 'unified-input-controller',
@@ -12,121 +28,105 @@ ecs.registerComponent({
   schemaDefaults: {
     blockDragLabel: 'audio',
     modelLabel: 'model',
-    audioEventName: 'play-audio-trigger',
+    audioEventName: WorldEvents.PLAY_AUDIO_TRIGGER,
   },
   add: (world, component) => {
-    const {eid, schema} = component
-    const target = (schema as any).targetEid || eid
-    const blockLabel = String((schema as any).blockDragLabel ?? 'audio')
-    const modelLabel = String((schema as any).modelLabel ?? 'model')
-    const audioEvent = String((schema as any).audioEventName ?? 'play-audio-trigger')
+    type Listener = Parameters<typeof world.events.addListener>[2]
 
-    let isDragging = false
-    let lastHitAudioEid: any = null
-    let lastX = 0; let lastY = 0
+    const {eid} = component
+    const {targetEid, blockDragLabel, modelLabel, audioEventName} = component.schema
+    const target = targetEid || eid
+    const globalId = world.events.globalId
 
-    const isDescendant = (child: any, parent: any): boolean => {
-      let current = child
+    let dragging = false
+    let pressedAudio: Eid | null = null
+    let last = {x: 0, y: 0}
+
+    const classify = (hit: Eid): Hit => {
+      let result: Hit = null
+      let current: Eid | undefined = hit
       while (current) {
-        if (current === parent) return true
-        current = world.getParent(current)
-      }
-      return false
-    }
-
-    const onTouchStart = (ev: any) => {
-      // Only process if the hit object is inside THIS target's tree
-      const hitEid = ev?.data?.target ?? ev?.data?.targetEid
-      if (!hitEid || !isDescendant(hitEid, target)) return
-
-      const pos = ev?.data?.position
-      if (!pos) return
-
-      let current = hitEid
-      let foundType: 'audio' | 'model' | null = null
-
-      while (current) {
-        if (ObjectLabel.has(world, current)) {
-          const labelName = (ObjectLabel.get(world, current) as any).name
-          if (labelName === blockLabel) {
-            foundType = 'audio'
-            lastHitAudioEid = current
-            break
-          }
-          if (labelName === modelLabel) foundType = 'model'
-        }
+        const label = labelOf(world, current)
+        if (label === blockDragLabel) return {kind: 'audio', eid: current}
+        if (label === modelLabel) result = {kind: 'model'}
         if (current === target) break
         current = world.getParent(current)
       }
+      return result
+    }
 
-      if (foundType === 'audio') {
-        isDragging = false
-        world.events.dispatch(target, 'drag-state', {active: false})
-      } else if (foundType === 'model') {
-        isDragging = true
-        lastX = pos.x; lastY = pos.y
-        world.events.dispatch(target, 'drag-state', {active: true})
-        world.events.dispatch(world.events.globalId, 'on-drag-start', {
-          targetEid: target, x: pos.x, y: pos.y,
-        })
+    const setDragging = (value: boolean): void => {
+      dragging = value
+      world.events.dispatch(target, WorldEvents.DRAG_STATE, {active: value})
+    }
+
+    const onTouchStart: Listener = (event) => {
+      const data = event.data as TouchData | undefined
+      const hit = hitEntity(data)
+      const position = data?.position
+      if (!hit || !position || !isDescendant(world, hit, target)) return
+
+      const result = classify(hit)
+      if (result?.kind === 'audio') {
+        pressedAudio = result.eid
+        setDragging(false)
+      } else if (result?.kind === 'model') {
+        last = {x: position.x, y: position.y}
+        setDragging(true)
+        world.events.dispatch(globalId, WorldEvents.DRAG_START, {targetEid: target, x: position.x, y: position.y})
       }
     }
 
-    const onTouchMove = (ev: any) => {
-      if (!isDragging) return
-      const pos = ev?.data?.position
-      if (!pos) return
-
-      const dx = pos.x - lastX
-      const dy = pos.y - lastY
-      lastX = pos.x; lastY = pos.y
-
-      world.events.dispatch(world.events.globalId, 'on-drag', {
-        targetEid: target, deltaX: dx, deltaY: dy, x: pos.x, y: pos.y,
+    const onTouchMove: Listener = (event) => {
+      if (!dragging) return
+      const position = (event.data as TouchData | undefined)?.position
+      if (!position) return
+      const deltaX = position.x - last.x
+      const deltaY = position.y - last.y
+      last = {x: position.x, y: position.y}
+      world.events.dispatch(globalId, WorldEvents.DRAG, {
+        targetEid: target, deltaX, deltaY, x: position.x, y: position.y,
       })
     }
 
-    const onTouchEnd = (ev: any) => {
-      if (lastHitAudioEid && !isDragging) {
-        const endHitEid = ev?.data?.target ?? ev?.data?.targetEid
-        // Double check hit hasn't moved to a different target tree during release
-        if (endHitEid && isDescendant(endHitEid, lastHitAudioEid)) {
-          world.events.dispatch(lastHitAudioEid, audioEvent, {sourceEid: eid})
+    const onTouchEnd: Listener = (event) => {
+      const data = event.data as TouchData | undefined
+
+      if (pressedAudio && !dragging) {
+        const releasedOn = hitEntity(data)
+        if (releasedOn && isDescendant(world, releasedOn, pressedAudio)) {
+          world.events.dispatch(pressedAudio, audioEventName, {sourceEid: eid})
         }
       }
 
-      if (isDragging) {
-        world.events.dispatch(world.events.globalId, 'on-drag-end', {
+      if (dragging) {
+        world.events.dispatch(globalId, WorldEvents.DRAG_END, {
           targetEid: target,
-          x: ev?.data?.position?.x ?? lastX,
-          y: ev?.data?.position?.y ?? lastY,
-          vx: ev?.data?.vx || 0,
-          vy: ev?.data?.vy || 0,
-          speed: ev?.data?.speed || 0,
+          x: data?.position?.x ?? last.x,
+          y: data?.position?.y ?? last.y,
+          vx: data?.vx || 0,
+          vy: data?.vy || 0,
+          speed: data?.speed || 0,
         })
-        world.events.dispatch(target, 'drag-state', {active: false})
+        setDragging(false)
       }
 
-      isDragging = false
-      lastHitAudioEid = null
+      dragging = false
+      pressedAudio = null
     }
 
-    // Assign to a variable so we can remove them later
-    const handlers = {onTouchStart, onTouchMove, onTouchEnd}
-    ;(component as any)._handlers = handlers
+    world.events.addListener(globalId, ecs.input.SCREEN_TOUCH_START, onTouchStart)
+    world.events.addListener(globalId, ecs.input.SCREEN_TOUCH_MOVE, onTouchMove)
+    world.events.addListener(globalId, ecs.input.SCREEN_TOUCH_END, onTouchEnd)
 
-    world.events.addListener(world.events.globalId, ecs.input.SCREEN_TOUCH_START, onTouchStart)
-    world.events.addListener(world.events.globalId, ecs.input.SCREEN_TOUCH_MOVE, onTouchMove)
-    world.events.addListener(world.events.globalId, ecs.input.SCREEN_TOUCH_END, onTouchEnd)
+    cleanups.set(eid, () => {
+      world.events.removeListener(globalId, ecs.input.SCREEN_TOUCH_START, onTouchStart)
+      world.events.removeListener(globalId, ecs.input.SCREEN_TOUCH_MOVE, onTouchMove)
+      world.events.removeListener(globalId, ecs.input.SCREEN_TOUCH_END, onTouchEnd)
+    })
   },
-
-  // Remove listeners when component is removed
   remove: (world, component) => {
-    const handlers = (component as any)._handlers
-    if (handlers) {
-      world.events.removeListener(world.events.globalId, ecs.input.SCREEN_TOUCH_START, handlers.onTouchStart)
-      world.events.removeListener(world.events.globalId, ecs.input.SCREEN_TOUCH_MOVE, handlers.onTouchMove)
-      world.events.removeListener(world.events.globalId, ecs.input.SCREEN_TOUCH_END, handlers.onTouchEnd)
-    }
+    cleanups.get(component.eid)?.()
+    cleanups.delete(component.eid)
   },
 })
