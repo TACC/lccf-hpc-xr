@@ -23,7 +23,7 @@ ecs.registerComponent({
   schemaDefaults: {
     type: 'heatsink',
     mode: 'technical',
-    triggerEventName: WorldEvents.PLAY_AUDIO_TRIGGER,
+    triggerEventName: 'play-audio-trigger',
   },
   stateMachine: ({world, eid, schemaAttribute}) => {
     const {type, mode, triggerEventName} = schemaAttribute.get(eid)

@@ -28,7 +28,7 @@ ecs.registerComponent({
   schemaDefaults: {
     blockDragLabel: 'audio',
     modelLabel: 'model',
-    audioEventName: WorldEvents.PLAY_AUDIO_TRIGGER,
+    audioEventName: 'play-audio-trigger',
   },
   add: (world, component) => {
     type Listener = Parameters<typeof world.events.addListener>[2]
