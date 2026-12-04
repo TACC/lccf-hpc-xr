@@ -21,6 +21,7 @@ const FACE_SPEED = 6
 const PARKED_Y = -1000000
 const PARKED_SCALE = 0.000001
 const MAX_FRAME_SECONDS = 0.1
+const SWITCH_DWELL_MS = 600
 
 const OUT_OF_VIEW_COS = Math.cos((OUT_OF_VIEW_ANGLE_DEGREES * Math.PI) / 180)
 
@@ -41,13 +42,15 @@ interface Placement {
 
 interface ActiveCard {
   eid: Eid
+  targetName: string
   placement: Placement | null
   close: () => void
   send: (event: string, data: object) => void
 }
 
 let active: ActiveCard | null = null
-let justClosed: string | null = null
+const closedUntilLost = new Set<string>()
+const trackedSince = new Map<string, number>()
 let targetSize = 1
 let currentSize = 1
 let controls: CardControls | null = null
@@ -156,21 +159,39 @@ ecs.registerComponent({
     const close = (): void => {
       if (active?.eid !== eid) return
       active = null
-      justClosed = targetName
+      closedUntilLost.add(targetName)
       send(WorldEvents.CARD_CLOSED, {rootEid: eid})
       park()
       getControls().setVisible(false)
     }
 
+    const open = (): void => {
+      active = {eid, targetName, placement: null, close, send}
+    }
+
     const onSeen: Listener = (e) => {
       const {name} = e.data as ImageTargetEventData
-      if (active || name !== targetName || name === justClosed) return
-      active = {eid, placement: null, close, send}
+      if (name !== targetName) return
+      const now = performance.now()
+      if (!trackedSince.has(name)) trackedSince.set(name, now)
+      if (closedUntilLost.has(name)) return
+
+      if (!active) {
+        open()
+        return
+      }
+      if (active.targetName === name) return
+      if (now - (trackedSince.get(name) ?? now) < SWITCH_DWELL_MS) return
+
+      active.close()
+      open()
     }
 
     const onLost: Listener = (e) => {
       const {name} = e.data as ImageTargetEventData
-      if (name === justClosed) justClosed = null
+      if (name !== targetName) return
+      trackedSince.delete(name)
+      closedUntilLost.delete(name)
     }
 
     const onNarrationChanged: Listener = (e) => {

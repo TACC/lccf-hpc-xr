@@ -19,7 +19,7 @@ const STEPS: HelpStep[] = [
   {title: 'Spin', body: 'Drag the 3D model with your finger to turn it around.'},
   {title: 'Resize', body: `Use ${chip('−')} ${chip('+')} to make the card smaller or bigger.`},
   {title: 'Listen', body: `Tap the speaker panel or use ${chip('Prev')} ${chip('Next')} to play the narration and read along.`},
-  {title: 'Move on', body: `Tap ${chip('Close')} when you are done, then scan the next image.`},
+  {title: 'Move on', body: `Scan the next image to switch cards, or tap ${chip('Close')}`},
 ]
 
 const CSS = `
